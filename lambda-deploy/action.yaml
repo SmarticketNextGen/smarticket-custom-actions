@@ -1,0 +1,210 @@
+name: "Lambda Deploy (Build & Deploy container image)"
+description: "Build a Docker target, push it to ECR, and point an existing container-image Lambda at it"
+inputs:
+  aws_region:
+    required: true
+    description: "AWS region (e.g., us-east-1)"
+  ecr_repository:
+    required: true
+    description: "ECR repository name for the Lambda image"
+  function_name:
+    required: true
+    description: "Lambda function name to update"
+  docker_target:
+    required: false
+    default: "lambda"
+    description: "Dockerfile stage passed to docker build --target"
+  role_to_assume:
+    required: true
+    description: "IAM role ARN to assume via GitHub OIDC"
+  env_json:
+    required: false
+    default: "{}"
+    description: "JSON object of docker build args (key/value). Keys must be declared as ARG in Dockerfile to take effect."
+
+outputs:
+  image:
+    description: "Image URI for the commit SHA tag"
+    value: ${{ steps.image.outputs.image }}
+  image_exists:
+    description: "Whether the commit SHA image tag already existed in ECR"
+    value: ${{ steps.image.outputs.exists }}
+  function_updated:
+    description: "Whether the Lambda function existed and was updated"
+    value: ${{ steps.function.outputs.exists }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Configure AWS credentials (OIDC)
+      uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
+      with:
+        role-to-assume: ${{ inputs.role_to_assume }}
+        aws-region: ${{ inputs.aws_region }}
+
+    - name: Login to Amazon ECR
+      id: login-ecr
+      uses: aws-actions/amazon-ecr-login@03f1aad4c6c7ffd436567f42f9384779290529bd # v2.1.7
+
+    - name: Resolve image URI and check ECR tag
+      id: image
+      shell: bash
+      env:
+        ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+        ECR_REPOSITORY: ${{ inputs.ecr_repository }}
+        IMAGE_TAG: ${{ github.sha }}
+      run: |
+        set -euo pipefail
+
+        IMAGE_URI="$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
+        ERR_FILE="$RUNNER_TEMP/lambda-ecr-check.err"
+
+        echo "image=$IMAGE_URI" >> "$GITHUB_OUTPUT"
+
+        if aws ecr describe-images \
+          --repository-name "$ECR_REPOSITORY" \
+          --image-ids imageTag="$IMAGE_TAG" \
+          >/dev/null 2>"$ERR_FILE"; then
+          echo "exists=true" >> "$GITHUB_OUTPUT"
+          echo "::notice::Image $IMAGE_URI is already in ECR. Skipping the build; the deploy still runs."
+        else
+          status=$?
+          if grep -q "ImageNotFoundException" "$ERR_FILE"; then
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Image $IMAGE_URI does not exist in ECR. Continuing with build and deploy."
+          else
+            cat "$ERR_FILE" >&2
+            exit "$status"
+          fi
+        fi
+
+    - name: Check workspace checkout
+      id: workspace
+      if: steps.image.outputs.exists != 'true'
+      shell: bash
+      env:
+        EXPECTED_SHA: ${{ github.sha }}
+      run: |
+        set -euo pipefail
+
+        HEAD_SHA="$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD 2>/dev/null || true)"
+        if [ "$HEAD_SHA" = "$EXPECTED_SHA" ] && [ -f "$GITHUB_WORKSPACE/Dockerfile" ]; then
+          echo "checked_out=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "checked_out=false" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Checkout
+      if: steps.image.outputs.exists != 'true' && steps.workspace.outputs.checked_out != 'true'
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+    - name: Build Docker args from env_json
+      id: buildargs
+      if: steps.image.outputs.exists != 'true'
+      shell: bash
+      env:
+        ENV_JSON: ${{ inputs.env_json }}
+      run: |
+        set -euo pipefail
+
+        ARGS_FILE="$RUNNER_TEMP/lambda-buildargs.bin"
+
+        ARGS_FILE="$ARGS_FILE" python3 - <<'PY'
+        import json, os
+        data = json.loads(os.environ.get("ENV_JSON") or "{}")
+
+        with open(os.environ["ARGS_FILE"], "wb") as out:
+            for k, v in (data or {}).items():
+                if v is None or v == "":
+                    continue
+                out.write(b"--build-arg\0")
+                out.write(f"{k}={v}".encode("utf-8") + b"\0")
+        PY
+
+        echo "file=$ARGS_FILE" >> "$GITHUB_OUTPUT"
+
+    - name: Build, tag, and push
+      if: steps.image.outputs.exists != 'true'
+      shell: bash
+      env:
+        IMAGE_URI: ${{ steps.image.outputs.image }}
+        DOCKER_TARGET: ${{ inputs.docker_target }}
+        ARGS_FILE: ${{ steps.buildargs.outputs.file }}
+      run: |
+        set -euo pipefail
+
+        BUILD_ARGS=()
+        mapfile -d '' BUILD_ARGS < "$ARGS_FILE"
+
+        docker build "${BUILD_ARGS[@]}" \
+          --target "$DOCKER_TARGET" \
+          --provenance=false \
+          -t "$IMAGE_URI" .
+        docker push "$IMAGE_URI"
+
+    - name: Check Lambda function
+      id: function
+      shell: bash
+      env:
+        FUNCTION_NAME: ${{ inputs.function_name }}
+      run: |
+        set -euo pipefail
+
+        ERR_FILE="$RUNNER_TEMP/lambda-get-function.err"
+
+        if PREVIOUS_IMAGE="$(aws lambda get-function \
+          --function-name "$FUNCTION_NAME" \
+          --query "Code.ImageUri" \
+          --output text 2>"$ERR_FILE")"; then
+          echo "exists=true" >> "$GITHUB_OUTPUT"
+          echo "previous_image=$PREVIOUS_IMAGE" >> "$GITHUB_OUTPUT"
+        else
+          status=$?
+          if grep -q "ResourceNotFoundException" "$ERR_FILE"; then
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Lambda function $FUNCTION_NAME does not exist yet. The image is in ECR; skipping the function update."
+          else
+            cat "$ERR_FILE" >&2
+            exit "$status"
+          fi
+        fi
+
+    - name: Update Lambda function code
+      if: steps.function.outputs.exists == 'true'
+      shell: bash
+      env:
+        FUNCTION_NAME: ${{ inputs.function_name }}
+        ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+        ECR_REPOSITORY: ${{ inputs.ecr_repository }}
+        IMAGE_TAG: ${{ github.sha }}
+        PREVIOUS_IMAGE: ${{ steps.function.outputs.previous_image }}
+      run: |
+        set -euo pipefail
+
+        DIGEST="$(aws ecr describe-images \
+          --repository-name "$ECR_REPOSITORY" \
+          --image-ids imageTag="$IMAGE_TAG" \
+          --query "imageDetails[0].imageDigest" \
+          --output text)"
+
+        case "$DIGEST" in
+          sha256:*) ;;
+          *)
+            echo "::error::Could not resolve the digest of $ECR_REPOSITORY:$IMAGE_TAG" >&2
+            exit 1
+            ;;
+        esac
+
+        IMAGE_URI="$ECR_REGISTRY/$ECR_REPOSITORY@$DIGEST"
+
+        echo "::notice::Lambda function $FUNCTION_NAME ran $PREVIOUS_IMAGE; deploying $IMAGE_URI ($IMAGE_TAG)"
+
+        aws lambda update-function-code \
+          --function-name "$FUNCTION_NAME" \
+          --image-uri "$IMAGE_URI" \
+          --query "{FunctionName: FunctionName, LastUpdateStatus: LastUpdateStatus}" \
+          --output text
+
+        aws lambda wait function-updated --function-name "$FUNCTION_NAME"
+
+        echo "::notice::Lambda function $FUNCTION_NAME now runs $IMAGE_URI"
